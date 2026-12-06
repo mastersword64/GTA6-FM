@@ -27,10 +27,12 @@ GTA6-FM injects a **Custom** station into GTA VI's radio wheel and renders a ful
 | **Local Music** | MP3, FLAC, WAV, OGG from `/data/gta6-fm/` and USB drives |
 | **Internet Radio** | HTTP streams (Icecast, Shoutcast) via `stations.txt` |
 | **M3U Playlists** | Drop `.m3u` files into the data directory |
+| **Jellyfin** | Your Jellyfin library or one playlist / album / artist / genre, as the **Jellyfin** folder, with covers |
 | **Loudness Normalization** | Per-track LUFS leveling (default -12 LUFS) |
 | **Band-Limited Resampler** | Windowed-sinc Kaiser resampling to 48 kHz — no aliasing |
 | **Gapless Playback** | Seamless transitions between tracks |
 | **Resume Playback** | Remembers last category and track across restarts |
+| **Game Radio Output** | `output=radio` (default): plays through the game's own radio stream: car speakers, muffling, radio volume, a parked car keeps playing |
 
 ### HDR GPU Overlay (MVFG Bridge)
 | | |
@@ -102,7 +104,7 @@ Pre-built ELFs are in the `release/` folder. Default: PS5 IP `10.0.0.196`, paylo
 
 1. Start GTA VI
 2. Send the payload — wait for "FM injected" notification
-3. Get in a vehicle — FM auto-tunes to Custom and starts playing
+3. Get in a vehicle and tune any station — the music replaces it (with `output=speaker`: FM auto-tunes to Custom)
 4. Press **R1 + Down** to open the full overlay menu
 
 ## Custom Stations
@@ -120,6 +122,30 @@ Bassdrive DnB=http://bassdrive.radioca.st:8702/
 > **Note:** Only `http://` URLs work. HTTPS is not supported.
 
 Find free stations at [radio-browser.info](https://www.radio-browser.info/).
+
+## Jellyfin
+
+Fill in `/data/gta6-fm/jellyfin.txt` (a template is created on first run; comments go on their own lines):
+
+```
+url=http://192.168.1.10:8096
+api_key=<key>
+```
+
+The **Jellyfin** folder then appears in the Folders tab; on first run it is the one that plays.
+
+| Key | |
+|---|---|
+| `url` | Server address: plain `http://`, use the IP |
+| `api_key` | Jellyfin Dashboard → API Keys |
+| `user` | Optional: whose library / playlists (default: first user) |
+| `playlist` | Optional: one playlist (name search) instead of the whole library |
+| `parent_id` | Optional: any item id (playlist, album, artist, library folder) |
+| `genre` | Optional: only this genre |
+| `limit` | Max tracks (0 = all, up to 4096) |
+| `bitrate` | Transcode bitrate in kbps (default 192) |
+
+The server transcodes each track to MP3. The library plays in album order (or shuffled), a playlist in its own order. Track and album covers come from the server.
 
 ## Built-In Stations
 
@@ -169,12 +195,22 @@ Edit `/data/gta6-fm/radio.txt` (auto-created on first run):
 
 ```
 shuffle=1          # 1 = shuffle / 0 = sequential
-volume=35          # 0-100
+volume=35          # 0-100 (speaker output)
+output=radio       # radio = through the game's radio / speaker = ShellUI side channel, Custom station
+track_notify=0     # 1 = a notification for every song
 ```
+
+### Output
+
+- `output=radio` feeds the player's audio into the decoded stream of whichever station is tuned (see
+  [docs/game-radio.md](docs/game-radio.md)). The game does the rest: the car's speakers and position, door and
+  exterior muffling, the radio volume setting, and a car left running keeps playing it.
+- `output=speaker` is the original output: a separate audio stub in SceShellUI with the silent **Custom** station.
+  The text menu shown without the MVFG bridge is drawn by that stub, so it needs `output=speaker`.
 
 ## Remote Control
 
-Send UDP to your PS5 on port `9112`:
+Send UDP to your PS5 on port `9112` (`9122` if 9112 is taken, e.g. by VI-Patch):
 
 ```bash
 echo "next" | nc -u <ps5-ip> 9112
@@ -182,7 +218,7 @@ echo "next" | nc -u <ps5-ip> 9112
 
 | Command | Action |
 |---------|--------|
-| `next` / `prev` | Switch station |
+| `next` / `prev` | Next / previous track or station |
 | `pause` / `resume` | Pause / resume |
 | `stop` | Stop player |
 | `vol 50` | Set volume |
@@ -218,6 +254,9 @@ Upload audio files via FTP to `/data/gta6-fm/` or put them on USB under a `radio
 7. Renders overlay UI into tile-ordered HDR buffer via `fm_bridge` shared memory
 8. MVFG's present thread composites the overlay into every game frame
 
+With `output=radio` steps 4–5 are replaced: the player writes its PCM into the game's own radio stream
+(`passthru.c`). See [docs/game-radio.md](docs/game-radio.md).
+
 ## Project Structure
 
 ```
@@ -229,6 +268,9 @@ src/
     cover_art.c        Cover art loader and thumbnail cache
     decoders.c         MP3/FLAC/WAV/OGG (dr_libs + stb_vorbis)
     stream.c           HTTP streaming, ICY metadata, DNS
+    jellyfin.c         Jellyfin library / playlist loading, covers
+    passthru.c         output=radio: PCM into the game's radio stream
+    kwrap.c            serializes the SDK's kernel r/w calls across threads
     fm_bridge.h        MVFG shared-memory bridge struct definition
     radio_icon_png.h   Embedded radio icon (auto-generated C byte array)
   svc/                 Audio service
