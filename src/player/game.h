@@ -7,6 +7,7 @@ typedef void (*game_log_fn)(const char *fmt, ...);
 pid_t game_find_gta(void);
 int game_init(game_log_fn log);
 int game_add_custom(void);
+int game_wait_obj(void);
 int game_install_caves(void);
 void game_cleanup_caves(void);
 int game_poll_custom(void);
@@ -46,3 +47,15 @@ int game_menu_poll(int menu_open);
 void game_kern_lock(void);
 void game_kern_unlock(void);
 int  game_dmap_write(uint64_t va, void *buf, size_t len);
+// station mode: The Vault on the wheel as the GTA6-FM station (returns its station object, 0 = failed)
+uint64_t game_station_setup(void);
+void game_tune_station(void);   // auto-tune to it (getting in a car, opening the menu)
+void game_station_label(const char *text);
+
+// wheel icon: The Vault's icon texture shows a 256x256 BC7 picture (64 KB); NULL = the game's own icon again
+void game_icon_set(const uint8_t *bc7);
+void game_icon_tick(void);
+// wheel open on the GTA6-FM station: 1 = next (R2), -1 = previous (L2), 2 = shuffle toggle (L3), 0 = nothing. ~50 ms polls.
+int game_wheel_pad(void);
+// live label: the open wheel rebuilds the station label after a song change (call every ~50 ms)
+void game_station_live_tick(void);
