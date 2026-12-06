@@ -24,14 +24,14 @@ src/svc/radio_svc.elf: src/svc/radio_svc.c src/svc/shellui_inject.c src/svc/over
 
 # 3. Build main radio player ELF (embeds the service ELF)
 $(OUT): src/player/radio.c src/player/decoders.c src/player/stream.c src/player/game.c \
-        src/player/gpu_overlay.c src/player/cover_art.c \
+        src/player/gpu_overlay.c src/player/cover_art.c src/player/jellyfin.c \
         src/svc/svc_inject.c src/svc/radio_svc.elf
 	$(CC) $(CFLAGS) \
 		-Isrc/player -Isrc/svc -Isrc/third_party \
 		-DVR_SVC_ELF='"src/svc/radio_svc.elf"' \
 		-o $@ \
 		src/player/radio.c src/player/decoders.c src/player/stream.c src/player/game.c \
-		src/player/gpu_overlay.c src/player/cover_art.c \
+		src/player/gpu_overlay.c src/player/cover_art.c src/player/jellyfin.c \
 		src/svc/svc_inject.c \
 		-lkernel_sys -lpthread -lkernel
 

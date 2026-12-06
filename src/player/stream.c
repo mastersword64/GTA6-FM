@@ -328,6 +328,58 @@ static size_t mp3_read_cb(void *ud, void *out, size_t bytes) {
 
 // seek and tell are NULL — dr_mp3 skips trailing-tag scanning for non-seekable streams
 
+// ---- plain GET of a whole response (used for the Jellyfin API) ----
+
+char *vr_http_get_n(const char *url, const char *extra_hdr, int *status, long max_bytes, long *out_len) {
+    char host[256], path[1024];
+    if (out_len) *out_len = 0;
+    int port;
+    *status = 0;
+    if (parse_url(url, host, sizeof host, &port, path, sizeof path)) return NULL;
+    int sock = tcp_connect(host, port);
+    if (sock < 0) return NULL;
+    struct timeval tv = { .tv_sec = 15 };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    char req[2048];
+    int n = snprintf(req, sizeof req,
+        "GET %s HTTP/1.0\r\n"
+        "Host: %s:%d\r\n"
+        "User-Agent: GTA6-FM/2.0\r\n"
+        "Accept: application/json\r\n"
+        "%s"
+        "Connection: close\r\n"
+        "\r\n", path, host, port, extra_hdr ? extra_hdr : "");
+    if (n >= (int)sizeof req || send(sock, req, n, 0) != n) { close(sock); return NULL; }
+    long cap = 64 * 1024, len = 0;
+    char *buf = malloc(cap + 1);
+    while (buf) {
+        if (len == cap) {
+            if (cap >= max_bytes) break;
+            cap *= 2;
+            char *nb = realloc(buf, cap + 1);
+            if (!nb) { free(buf); buf = NULL; break; }
+            buf = nb;
+        }
+        ssize_t r = recv(sock, buf + len, cap - len, 0);
+        if (r <= 0) break;
+        len += r;
+    }
+    close(sock);
+    if (!buf) return NULL;
+    buf[len] = 0;
+    if (!strncmp(buf, "HTTP/1.", 7) && len > 12) *status = atoi(buf + 9);
+    char *body = strstr(buf, "\r\n\r\n");
+    if (!body) { free(buf); return NULL; }
+    body += 4;
+    long blen = len - (long)(body - buf);
+    memmove(buf, body, blen + 1);
+    if (out_len) *out_len = blen;
+    return buf;
+}
+char *vr_http_get(const char *url, const char *extra_hdr, int *status, long max_bytes) {
+    return vr_http_get_n(url, extra_hdr, status, max_bytes, NULL);
+}
+
 // ---- public API ----
 
 int vr_is_stream(const char *path) {
@@ -365,7 +417,7 @@ vr_stream *vr_stream_open(const char *url, unsigned *rate, unsigned *ch,
     pthread_mutex_init(&s->rmx, NULL);
     pthread_cond_init(&s->rcv, NULL);
 
-    snprintf(s->title, sizeof s->title, "%s", station[0] ? station : host);
+    snprintf(s->title, sizeof s->title, "%s", station);
 
     if (title_out && title_sz)
         snprintf(title_out, title_sz, "%s", s->title);

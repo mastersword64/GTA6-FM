@@ -27,6 +27,7 @@ GTA6-FM injects a **Custom** station into GTA VI's radio wheel and renders a ful
 | **Local Music** | MP3, FLAC, WAV, OGG from `/data/gta6-fm/` and USB drives |
 | **Internet Radio** | HTTP streams (Icecast, Shoutcast) via `stations.txt` |
 | **M3U Playlists** | Drop `.m3u` files into the data directory |
+| **Jellyfin** | Your Jellyfin library or one playlist / album / artist / genre, as the **Jellyfin** folder, with covers |
 | **Loudness Normalization** | Per-track LUFS leveling (default -12 LUFS) |
 | **Band-Limited Resampler** | Windowed-sinc Kaiser resampling to 48 kHz — no aliasing |
 | **Gapless Playback** | Seamless transitions between tracks |
@@ -121,6 +122,30 @@ Bassdrive DnB=http://bassdrive.radioca.st:8702/
 
 Find free stations at [radio-browser.info](https://www.radio-browser.info/).
 
+## Jellyfin
+
+Fill in `/data/gta6-fm/jellyfin.txt` (a template is created on first run; comments go on their own lines):
+
+```
+url=http://192.168.1.10:8096
+api_key=<key>
+```
+
+The **Jellyfin** folder then appears in the Folders tab; on first run it is the one that plays.
+
+| Key | |
+|---|---|
+| `url` | Server address: plain `http://`, use the IP |
+| `api_key` | Jellyfin Dashboard → API Keys |
+| `user` | Optional: whose library / playlists (default: first user) |
+| `playlist` | Optional: one playlist (name search) instead of the whole library |
+| `parent_id` | Optional: any item id (playlist, album, artist, library folder) |
+| `genre` | Optional: only this genre |
+| `limit` | Max tracks (0 = all, up to 4096) |
+| `bitrate` | Transcode bitrate in kbps (default 192) |
+
+The server transcodes each track to MP3. The library plays in album order (or shuffled), a playlist in its own order. Track and album covers come from the server.
+
 ## Built-In Stations
 
 <details>
@@ -174,7 +199,7 @@ volume=35          # 0-100
 
 ## Remote Control
 
-Send UDP to your PS5 on port `9112`:
+Send UDP to your PS5 on port `9112` (`9122` if 9112 is taken, e.g. by VI-Patch):
 
 ```bash
 echo "next" | nc -u <ps5-ip> 9112
@@ -182,7 +207,7 @@ echo "next" | nc -u <ps5-ip> 9112
 
 | Command | Action |
 |---------|--------|
-| `next` / `prev` | Switch station |
+| `next` / `prev` | Next / previous track or station |
 | `pause` / `resume` | Pause / resume |
 | `stop` | Stop player |
 | `vol 50` | Set volume |
@@ -229,6 +254,7 @@ src/
     cover_art.c        Cover art loader and thumbnail cache
     decoders.c         MP3/FLAC/WAV/OGG (dr_libs + stb_vorbis)
     stream.c           HTTP streaming, ICY metadata, DNS
+    jellyfin.c         Jellyfin library / playlist loading, covers
     fm_bridge.h        MVFG shared-memory bridge struct definition
     radio_icon_png.h   Embedded radio icon (auto-generated C byte array)
   svc/                 Audio service

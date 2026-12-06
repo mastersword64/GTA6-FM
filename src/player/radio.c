@@ -2,6 +2,7 @@
 // Integrates with the game's radio wheel as a "Custom" station.
 //   music:    /data/gta6-fm/  and  /mnt/usb0..7/radio/
 //   stations: /data/gta6-fm/stations.txt  (Name=http://host:port/path)
+//   jellyfin: /data/gta6-fm/jellyfin.txt  (the "Jellyfin" folder)
 //   settings: /data/gta6-fm/radio.txt     (shuffle=1, volume=35)
 //   control:  UDP 0.0.0.0:9112 or /data/gta6-fm/cmd.txt:
 //             next | prev | pause | resume | stop | vol N | diag | status
@@ -28,6 +29,7 @@
 #include "game.h"
 #include "gpu_overlay.h"
 #include "cover_art.h"
+#include "jellyfin.h"
 #include "radio_icon_png.h"
 #include "../svc/svc_inject.h"
 
@@ -653,6 +655,11 @@ static void scan_categories(void) {
         g_cats[g_ncat].type = 1;
         g_ncat++;
     } }
+    if (g_ncat < MAX_CATS && jf_configured()) {
+        snprintf(g_cats[g_ncat].name, 32, "Jellyfin");
+        g_cats[g_ncat].type = 6;
+        g_ncat++;
+    }
     { DIR *md = opendir(DIR_);
       if (md) { struct dirent *me; int found = 0;
         while ((me = readdir(md))) { if (ext_m3u(me->d_name)) { found = 1; break; } }
@@ -692,6 +699,12 @@ static void scan_categories(void) {
     }
 }
 static void reload_playlist(int cat) {
+    static char *jf[MAXT]; int njf = 0;
+    if (g_cats[cat].type == 6 && jf_load(L, jf, &njf, MAXT) <= 0) {   // fetch first: a failed fetch keeps the list
+        for (int k = 0; k < njf; k++) free(jf[k]);
+        notify("Jellyfin failed - see radio.log");
+        return;
+    }
     for (int i = 0; i < g_nt; i++) { free(g_tracks[i]); g_tracks[i] = NULL; }
     g_nt = 0;
     g_thumb_start = -1;
@@ -714,9 +727,10 @@ static void reload_playlist(int cat) {
                 g_tracks[g_nt++] = strdup(g_favs[i]);
         }
         break;
+    case 6: memcpy(g_tracks, jf, njf * sizeof jf[0]); g_nt = njf; break;
     }
     if (!g_nt) return;
-    qsort(g_tracks, g_nt, sizeof g_tracks[0], cmp);
+    if (g_cats[cat].type != 6) qsort(g_tracks, g_nt, sizeof g_tracks[0], cmp);   // Jellyfin: album / playlist order
     if (g_shuffle) {
         srand((unsigned)time(NULL));
         for (int i = g_nt - 1; i > 0; i--) { int j = rand() % (i + 1); char *x = g_tracks[i]; g_tracks[i] = g_tracks[j]; g_tracks[j] = x; }
@@ -745,11 +759,12 @@ static int g_tab;               /* 0=folders, 1=tracks, 2=settings */
 static int g_folder_sel;
 static int g_settings_sel;
 
-static int find_radio_cat(void) {
+static int find_cat(int type) {
     for (int i = 0; i < g_ncat; i++)
-        if (g_cats[i].type == 1) return i;
+        if (g_cats[i].type == type) return i;
     return -1;
 }
+static int find_radio_cat(void) { return find_cat(1); }
 
 static void save_resume(void) {
     FILE *f = fopen(DIR_ "/resume.txt", "w");
@@ -798,6 +813,7 @@ static void build_folders(void) {
         case 3: f->icon = 1; f->detail[0] = 0; break;
         case 4: f->icon = 4; snprintf(f->detail, 48, "M3U playlists"); break;
         case 5: f->icon = 4; snprintf(f->detail, 48, "%d saved", g_nfav); break;
+        case 6: f->icon = 2; snprintf(f->detail, 48, "Jellyfin server"); break;
         default: f->icon = 1; f->detail[0] = 0; break;
         }
         if (i == g_cur_cat)
@@ -1784,12 +1800,26 @@ done:
     return cmd;
 }
 
+// copy of url for the log with any api_key=/ApiKey= value masked
+static const char *redact(const char *url) {
+    static char b[1024];
+    snprintf(b, sizeof b, "%s", url);
+    const char *keys[] = {"api_key=", "ApiKey=", "Token="};
+    for (int k = 0; k < 3; k++)
+        for (char *p = strstr(b, keys[k]); p; p = strstr(p, keys[k])) {
+            p += strlen(keys[k]);
+            char *e = p; while (*e && *e != '&') e++;
+            memmove(p + 5, e, strlen(e) + 1); memcpy(p, "<key>", 5); p += 5;
+        }
+    return b;
+}
+
 static int play_stream(const char *url) {
     unsigned rate = 0, ch = 0;
     char stitle[256];
     vr_stream *s = vr_stream_open(url, &rate, &ch, stitle, sizeof stitle);
     if (!s) {
-        L("cannot open stream %s", url);
+        L("cannot open stream %s", redact(url));
         g_stream_errors++;
         usleep(500000);
         int pending = poll_cmd();
@@ -1799,10 +1829,11 @@ static int play_stream(const char *url) {
     ov_set_now_playing_time(0, 0);
     if (!g_title[0])
         snprintf(g_title, sizeof g_title, "%s", stitle);
-    cover_load_for_station(g_title);
+    if (!cover_load_remote(url))
+        cover_load_for_station(g_title);
     if (!g_paused)
         write_nowplaying(g_title);
-    L("streaming %s (%u Hz, %u ch)", url, rate, ch);
+    L("streaming %s (%u Hz, %u ch)", redact(url), rate, ch);
     static int16_t in[CHUNK * 8];
     static int16_t out[PKT * 2];
     static float outf[PKT * 2];
@@ -1828,7 +1859,7 @@ static int play_stream(const char *url) {
         if (++title_cnt >= 50) {
             title_cnt = 0;
             const char *t = vr_stream_title(s);
-            if (strcmp(g_title, t)) {
+            if (t[0] && strcmp(g_title, t)) {
                 snprintf(g_title, sizeof g_title, "%s", t);
                 if (!g_paused)
                     write_nowplaying(g_title);
@@ -1925,18 +1956,27 @@ int main(void) {
     ca.sin_family = AF_INET;
     ca.sin_port = htons(9112);
     ca.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(g_ctl, (struct sockaddr *)&ca, sizeof ca)) { L("control port 9112 busy: cmd.txt only"); close(g_ctl); g_ctl = -1; }
+    if (bind(g_ctl, (struct sockaddr *)&ca, sizeof ca)) {
+        ca.sin_port = htons(9122);
+        if (bind(g_ctl, (struct sockaddr *)&ca, sizeof ca)) { L("control ports 9112/9122 busy: cmd.txt only"); close(g_ctl); g_ctl = -1; }
+        else L("control port 9112 busy: using 9122");
+    }
 
     load_settings();
     load_buttons();
     ov_set_widget(g_widget);
     cover_init();
+    cover_set_remote(jf_is_track, jf_image);
     scan_categories();
     L("%d categories:", g_ncat);
     for (int c = 0; c < g_ncat; c++)
         L("  [%d] %s (type %d)", c, g_cats[c].name, g_cats[c].type);
     int resume_track = load_resume();
-    if (!resume_track) reload_playlist(0);
+    if (!resume_track) {                          // first run: the Jellyfin folder if it is set up, else All
+        int jc = find_cat(6);
+        if (jc >= 0) reload_playlist(jc);
+        if (!g_nt) reload_playlist(0);
+    }
     if (!g_nt) { L("no music or stations found in " DIR_); return 1; }
     { int ns = 0; for (int j = 0; j < g_nt; j++) if (vr_is_stream(url_of(g_tracks[j]))) ns++;
       L("%d tracks (%d local, %d stations), shuffle %d, volume %d",

@@ -7,6 +7,7 @@
 #include "../third_party/stb_image.h"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,7 +45,7 @@ static uint8_t *load_file(const char *path, int *sz) {
     return buf;
 }
 
-static void centre_crop_scale(const uint8_t *src, int sw, int sh, int sc) {
+static void centre_crop_scale_to(uint32_t *dst, const uint8_t *src, int sw, int sh, int sc) {
     int crop = sw < sh ? sw : sh;
     int ox = (sw - crop) / 2, oy = (sh - crop) / 2;
     for (int dy = 0; dy < COVER_SZ; dy++) {
@@ -53,10 +54,11 @@ static void centre_crop_scale(const uint8_t *src, int sw, int sh, int sc) {
             int sx = ox + dx * crop / COVER_SZ;
             const uint8_t *p = src + ((size_t)sy * sw + sx) * sc;
             uint8_t r = p[0], g = p[1], b = p[2], a = sc >= 4 ? p[3] : 255;
-            g_pixels[dy * COVER_SZ + dx] = r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
+            dst[dy * COVER_SZ + dx] = r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
         }
     }
 }
+static void centre_crop_scale(const uint8_t *src, int sw, int sh, int sc) { centre_crop_scale_to(g_pixels, src, sw, sh, sc); }
 
 static int ext_is(const char *p, const char *e) {
     size_t n = strlen(p), m = strlen(e);
@@ -205,7 +207,85 @@ static const char *cover_names[] = {
     NULL
 };
 
+/* ---- remote covers (Jellyfin): fetched in a thread, so the menu and the audio never wait on the network ---- */
+static void downscale_to(const uint32_t *src, int ssz, uint32_t *dst, int dsz);
+static int (*g_remote_is)(const char *path);
+static char *(*g_remote_get)(const char *path, int px, long *len);
+static pthread_mutex_t g_rmx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_rcv = PTHREAD_COND_INITIALIZER;
+#define NP THUMB_SLOTS                        /* queue slot of the now-playing cover; 0..THUMB_SLOTS-1 = thumbnails */
+static char g_rpath[THUMB_SLOTS + 1][1024];   /* "" = nothing pending */
+static unsigned g_rgen[THUMB_SLOTS + 1];      /* bumped when a pending or running fetch is no longer wanted */
+
+static void *remote_thread(void *arg) {
+    static uint32_t px[COVER_SZ * COVER_SZ];
+    static char path[1024];
+    for (;;) {
+        pthread_mutex_lock(&g_rmx);
+        int slot = -1;
+        while (slot < 0) {
+            for (int i = NP; i >= 0 && slot < 0; i--) if (g_rpath[i][0]) slot = i;   /* now playing first */
+            if (slot < 0) pthread_cond_wait(&g_rcv, &g_rmx);
+        }
+        memcpy(path, g_rpath[slot], sizeof path);
+        g_rpath[slot][0] = 0;
+        unsigned gen = g_rgen[slot];
+        pthread_mutex_unlock(&g_rmx);
+        long len = 0;
+        uint8_t *img = (uint8_t *)g_remote_get(path, COVER_SZ, &len);
+        int w = 0, h = 0, c = 0;
+        uint8_t *dec = img ? stbi_load_from_memory(img, (int)len, &w, &h, &c, 0) : NULL;
+        int ok = dec && w >= 4 && h >= 4 && c >= 3;
+        if (ok) centre_crop_scale_to(px, dec, w, h, c);
+        if (dec) stbi_image_free(dec);
+        free(img);
+        pthread_mutex_lock(&g_rmx);
+        if (ok && gen == g_rgen[slot]) {
+            if (slot == NP) { memcpy(g_pixels, px, sizeof g_pixels); g_ready = 1; g_last_dir[0] = 0; }
+            else { downscale_to(px, COVER_SZ, g_thumbs[slot], THUMB_SZ); g_thumb_ok[slot] = 1; }
+        }
+        pthread_mutex_unlock(&g_rmx);
+    }
+    return arg;
+}
+
+void cover_set_remote(int (*is_remote)(const char *path), char *(*get)(const char *path, int px, long *len)) {
+    static pthread_t th;
+    if (g_remote_get || !is_remote || !get) return;
+    g_remote_is = is_remote;
+    g_remote_get = get;
+    if (pthread_create(&th, NULL, remote_thread, NULL)) g_remote_get = NULL;
+}
+
+static int remote_queue(int slot, const char *path) {
+    if (!g_remote_get || !path || !g_remote_is(path)) return 0;
+    pthread_mutex_lock(&g_rmx);
+    snprintf(g_rpath[slot], sizeof g_rpath[slot], "%s", path);
+    g_rgen[slot]++;
+    pthread_cond_signal(&g_rcv);
+    pthread_mutex_unlock(&g_rmx);
+    return 1;
+}
+
+int cover_load_remote(const char *path) {
+    if (!g_remote_get || !path || !g_remote_is(path)) return 0;
+    pthread_mutex_lock(&g_rmx);
+    memcpy(g_pixels, g_default_station_art, sizeof g_pixels);   /* until the fetch lands */
+    g_ready = 1;
+    g_last_dir[0] = 0;
+    pthread_mutex_unlock(&g_rmx);
+    return remote_queue(NP, path);
+}
+
+static void remote_cancel_np(void) {
+    pthread_mutex_lock(&g_rmx);
+    g_rpath[NP][0] = 0;
+    g_rgen[NP]++;
+    pthread_mutex_unlock(&g_rmx);
+}
+
 int cover_load_for_track(const char *track_path) {
+    remote_cancel_np();
     if (!track_path) { g_ready = 0; return 0; }
 
     char dir[256];
@@ -252,6 +332,7 @@ static void sanitize_name(char *out, size_t n, const char *name) {
 }
 
 int cover_load_for_station(const char *station_name) {
+    remote_cancel_np();
     if (!station_name || !station_name[0]) {
         memcpy(g_pixels, g_default_station_art, sizeof g_pixels);
         g_ready = 1;
@@ -343,7 +424,9 @@ static void downscale_to(const uint32_t *src, int ssz, uint32_t *dst, int dsz) {
 int cover_load_thumb(int slot, const char *path, const char *artist, const char *title) {
     if (slot < 0 || slot >= THUMB_SLOTS) return 0;
     g_thumb_ok[slot] = 0;
+    if (remote_queue(slot, path)) return 0;
 
+    pthread_mutex_lock(&g_rmx);
     uint32_t saved[COVER_SZ * COVER_SZ];
     int saved_ready = g_ready;
     char saved_dir[256];
@@ -395,11 +478,14 @@ int cover_load_thumb(int slot, const char *path, const char *artist, const char 
     memcpy(g_pixels, saved, sizeof saved);
     memcpy(g_last_dir, saved_dir, sizeof saved_dir);
     g_ready = saved_ready;
+    pthread_mutex_unlock(&g_rmx);
     return ok;
 }
 
 void cover_clear_thumbs(void) {
-    for (int i = 0; i < THUMB_SLOTS; i++) g_thumb_ok[i] = 0;
+    pthread_mutex_lock(&g_rmx);
+    for (int i = 0; i < THUMB_SLOTS; i++) { g_thumb_ok[i] = 0; g_rpath[i][0] = 0; g_rgen[i]++; }
+    pthread_mutex_unlock(&g_rmx);
 }
 
 int cover_thumb_ready(int slot) {
